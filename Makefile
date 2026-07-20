@@ -1,9 +1,18 @@
 all: build install lint
 
-.PHONY: build install
+.PHONY: all build install test test-unit test-shell-search lint
 
 build:
 	glib-compile-schemas --strict --targetdir=schemas/ schemas
+
+test: test-unit test-shell-search
+
+test-unit:
+	gjs -m tests/test_lifecycle.js
+	gjs -m tests/test_timer.js
+
+test-shell-search: build
+	dbus-run-session -- bash tests/run-shell-search.sh
 
 install:
 	mkdir -p ~/.local/share/gnome-shell/extensions/search-light@icedman.github.com/

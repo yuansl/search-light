@@ -31,6 +31,11 @@ import { trySpawnCommandLine } from 'resource:///org/gnome/shell/misc/util.js';
 
 import { Timer } from './timer.js';
 import { Style } from './style.js';
+import {
+  PropertyPatchSet,
+  SignalConnectionSet,
+  restoreActorBestEffort,
+} from './lifecycle.js';
 
 import { TintEffect } from './effects/tint_effect.js';
 import { MonochromeEffect } from './effects/monochrome_effect.js';
@@ -58,8 +63,15 @@ var SearchLight = GObject.registerClass(
 
 export default class SearchLightExt extends Extension {
   enable() {
-    Main.overview.graphene = Graphene;
-    
+    this._disabled = false;
+    this._focusGeneration = 0;
+    this._deferredHideId = null;
+    this._deferredHideRequiresFocusOutside = false;
+    this._animationGeneration = 0;
+    this._extensionState = new PropertyPatchSet();
+    this._extensionState.patch(Main.overview, 'graphene', Graphene);
+    this._unredirectDisabled = false;
+
     this._style = new Style();
 
     this._hiTimer = new Timer('hi-res timer');
@@ -196,11 +208,7 @@ export default class SearchLightExt extends Extension {
       // this.show();
     }, 500);
 
-    Main.overview.searchLight = this;
-
-    let appInfo = Gio.DesktopAppInfo.new_from_filename(
-      `${this.path}/apps/org.gnome.Calculator.desktop`,
-    );
+    this._extensionState.patch(Main.overview, 'searchLight', this);
 
     let _providers = [];
 
@@ -221,55 +229,116 @@ export default class SearchLightExt extends Extension {
   }
 
   disable() {
-    this._hiTimer?.shutdown();
-    this._loTimer?.shutdown();
-    this._hiTimer = null;
-    this._loTimer = null;
+    this._disabled = true;
+    this._animationGeneration++;
+    this._cleanup('cancel deferred hide', () => this._cancelDeferredHide());
+    this._cleanup('cancel startup timer', () => {
+      if (this._startupSeq) this._hiTimer?.cancel(this._startupSeq);
+      this._startupSeq = null;
+    });
+    this._cleanup('cancel animation timer', () => {
+      if (this._animSeq) this._hiTimer?.cancel(this._animSeq);
+      this._animSeq = null;
+    });
 
-    if (this._indicator) {
-      this._indicator.disconnectObject(this);
-      if (this._indicator.get_parent()) {
-        this._indicator.get_parent().remove_child(this._indicator);
-      }
+    this._hiding = false;
+    this._visible = false;
+    this._cleanup('remove transitions', () =>
+      this.mainContainer?.remove_all_transitions(),
+    );
+    this._cleanup('disconnect events', () => this._remove_events());
+    this._cleanup('release overview search UI', () => this._release_ui());
+    this._cleanup('restore compositor unredirect', () =>
+      this._restoreUnredirect(),
+    );
+
+    this._cleanup('disconnect overview signals', () =>
+      Main.overview.disconnectObject(this),
+    );
+    this._cleanup('disconnect app signals', () =>
+      Shell.AppSystem.get_default().disconnectObject(this),
+    );
+    this._cleanup('disconnect display signals', () =>
+      global.display.disconnectObject(this),
+    );
+
+    this._cleanup('remove panel indicator', () => {
+      const indicator = this._indicator;
       this._indicator = null;
-    }
+      indicator?.disconnectObject(this);
+      indicator?.get_parent()?.remove_child(indicator);
+    });
 
-    this._style.unloadAll();
-    this._style = null;
+    this._cleanup('unload styles', () => {
+      this._style?.unloadAll();
+      this._style = null;
+    });
 
-    this._settingsKeys.disconnectSettings();
+    this._cleanup('disconnect settings', () =>
+      this._settingsKeys?.disconnectSettings(),
+    );
     this._settings = null;
 
-    this._desktopSettings.disconnectObject();
+    this._cleanup('disconnect desktop settings', () =>
+      this._desktopSettings?.disconnectObject(this),
+    );
     this._desktopSettings = null;
 
-    if (this.accel) {
-      this.accel.disable();
-      delete this.accel;
+    this._cleanup('disable primary shortcut', () => {
+      this.accel?.disable();
       this.accel = null;
-    }
-    if (this.accel2) {
-      this.accel2.disable();
-      delete this.accel2;
+    });
+    this._cleanup('disable secondary shortcut', () => {
+      this.accel2?.disable();
       this.accel2 = null;
-    }
+    });
 
-    this._removeProviders();
+    this._cleanup('remove search providers', () => this._removeProviders());
     this._providers = null;
 
-    if (this._background) {
-      if (this._background.get_parent()) {
-        this._background.get_parent().remove_child(this._background);
-      }
+    this._cleanup('remove background actor', () => {
+      const background = this._background;
       this._background = null;
-    }
+      background?.get_parent()?.remove_child(background);
+    });
 
-    Main.layoutManager.removeChrome(this.mainContainer);
-    this.mainContainer = null;
+    this._cleanup('restore extension state', () =>
+      this._restorePatchedState(
+        this._extensionState,
+        'failed to restore extension state',
+      ),
+    );
+    this._extensionState = null;
+
+    this._cleanup('remove main container', () => {
+      if (this.mainContainer)
+        Main.layoutManager.removeChrome(this.mainContainer);
+      this.mainContainer = null;
+    });
+    this.container = null;
+
+    this._cleanup('shutdown hi-res timer', () => this._hiTimer?.shutdown());
+    this._cleanup('shutdown lo-res timer', () => this._loTimer?.shutdown());
+    this._hiTimer = null;
+    this._loTimer = null;
+  }
+
+  _cleanup(operation, callback) {
+    try {
+      callback();
+    } catch (err) {
+      logError(err, `Search Light: failed to ${operation}`);
+    }
   }
 
   _createIndicator() {
     if (this._indicator) return;
+
+    if (!Main.panel || !Main.panel._rightBox) {
+      log('Search Light: panel or _rightBox not available');
+      return;
+    }
+
     this._indicator = new St.Button({
       style_class: 'panel-status-indicators-box',
     });
@@ -288,7 +357,7 @@ export default class SearchLightExt extends Extension {
       Main.panel._rightBox.insert_child_at_index(this._indicator, 0);
       this._indicator.visible = this.show_panel_icon;
     } catch (err) {
-      console.log(err);
+      logError(err);
     }
   }
 
@@ -439,52 +508,91 @@ export default class SearchLightExt extends Extension {
   show() {
     if (Main.overview.visible) return;
 
+    this._cancelDeferredHide();
+    this._animationGeneration++;
+    this._hiding = false;
+    if (this.mainContainer) {
+      this.mainContainer.remove_all_transitions();
+    }
     if (this._animSeq) {
       this._hiTimer.cancel(this._animSeq);
       this._animSeq = null;
     }
-    this._acquire_ui();
+    if (!this._acquire_ui()) return;
 
-    if (this._bgActor) {
-      let bgSource = Main.layoutManager._backgroundGroup.get_child_at_index(0);
-      this._bgActor.set_content(bgSource.get_content());
-    }
-
-    this._updateCss();
-    this._layout();
-
-    global.compositor.disable_unredirect();
-
-    this.mainContainer.show();
-    this.container.show();
-    this._add_events();
-
-    // fixes the background size relative to text - after adjusting font size
-    this._animSeq = this._hiTimer.runOnce(() => {
-      this._animSeq = null;
-      this._layout();
-      // animate after adjust so width+height are correct
-      if (this._useAnimations) {
-        this.mainContainer.opacity = 0;
-        this.mainContainer.scale_x = 0.9;
-        this.mainContainer.scale_y = 0.9;
-        this.mainContainer.translation_x = (this.width * 0.1) / 2;
-        this.mainContainer.translation_y = (this.height * 0.1) / 2;
-        this.mainContainer.ease({
-          opacity: 255,
-          scale_x: 1.0,
-          scale_y: 1.0,
-          translation_x: 0,
-          translation_y: 0,
-          duration: this._animationSpeed,
-          mode: Clutter.AnimationMode.EASE_OUT,
-        });
-      } else {
-        this.mainContainer.scale_x = 1.0;
-        this.mainContainer.scale_y = 1.0;
-        this.mainContainer.opacity = 255;
+    try {
+      if (this._bgActor) {
+        let bgSource =
+          Main.layoutManager._backgroundGroup.get_child_at_index(0);
+        this._bgActor.set_content(bgSource.get_content());
       }
-    }, 100);
+
+      this._updateCss();
+      this._layout();
+
+      this._disableUnredirect();
+
+      this.mainContainer.show();
+      this.container.show();
+      this._add_events();
+
+      // fixes the background size relative to text - after adjusting font size
+      this._animSeq = this._hiTimer.runOnce(() => {
+        this._animSeq = null;
+        try {
+          this._layout();
+          // animate after adjust so width+height are correct
+          if (this._useAnimations) {
+            this.mainContainer.opacity = 0;
+            this.mainContainer.scale_x = 0.9;
+            this.mainContainer.scale_y = 0.9;
+            this.mainContainer.translation_x = (this.width * 0.1) / 2;
+            this.mainContainer.translation_y = (this.height * 0.1) / 2;
+            this.mainContainer.ease({
+              opacity: 255,
+              scale_x: 1.0,
+              scale_y: 1.0,
+              translation_x: 0,
+              translation_y: 0,
+              duration: this._animationSpeed,
+              mode: Clutter.AnimationMode.EASE_OUT,
+            });
+          } else {
+            this.mainContainer.scale_x = 1.0;
+            this.mainContainer.scale_y = 1.0;
+            this.mainContainer.opacity = 255;
+          }
+        } catch (err) {
+          this._rollbackShow(err);
+        }
+      }, 100);
+    } catch (err) {
+      this._rollbackShow(err);
+    }
+  }
+
+  _rollbackShow(err) {
+    logError(err, 'Search Light: failed to show search UI');
+    this._animationGeneration++;
+    this._visible = false;
+    this._hiding = false;
+    if (this._animSeq) {
+      this._cleanup('cancel failed show timer', () =>
+        this._hiTimer?.cancel(this._animSeq),
+      );
+      this._animSeq = null;
+    }
+    this._cleanup('remove failed show transitions', () =>
+      this.mainContainer?.remove_all_transitions(),
+    );
+    this._cleanup('disconnect failed show events', () => this._remove_events());
+    this._cleanup('release failed show UI', () => this._release_ui());
+    this._cleanup('hide failed show container', () =>
+      this.mainContainer?.hide(),
+    );
+    this._cleanup('restore failed show unredirect', () =>
+      this._restoreUnredirect(),
+    );
   }
 
   hide() {
@@ -492,10 +600,20 @@ export default class SearchLightExt extends Extension {
       return;
     }
 
-    this._release_ui();
+    this._cancelDeferredHide();
+    const animationGeneration = ++this._animationGeneration;
+    if (this._startupSeq) {
+      this._hiTimer.cancel(this._startupSeq);
+      this._startupSeq = null;
+    }
+    this._hiTimer.cancel(this._animSeq);
+    this._animSeq = null;
+    this._visible = false;
     this._remove_events();
+    this._release_ui();
 
     if (this._useAnimations) {
+      this._hiding = true;
       this.mainContainer.ease({
         opacity: 0,
         scale_x: 0.9,
@@ -505,16 +623,21 @@ export default class SearchLightExt extends Extension {
         duration: this._animationSpeed,
         mode: Clutter.AnimationMode.EASE_OUT,
         onComplete: () => {
-          this._visible = false;
+          if (
+            !this._hiding ||
+            animationGeneration !== this._animationGeneration
+          )
+            return;
+          this._hiding = false;
           this.mainContainer.hide();
-          global.compositor.enable_unredirect();
+          this._restoreUnredirect();
         },
       });
     } else {
+      this._hiding = false;
       this.mainContainer.opacity = 0;
-      this._visible = false;
       this.mainContainer.hide();
-      global.compositor.enable_unredirect();
+      this._restoreUnredirect();
     }
     // this._hidePopups();
   }
@@ -575,7 +698,7 @@ export default class SearchLightExt extends Extension {
     // this.initial_height += font_size * 2 * this.scaleFactor;
     // console.log(`${this.initial_height} ${this._entry.height}`);
 
-    this.initial_height = this._entry.height + 4 * this.scaleFactor;
+    this.initial_height = (this._entry?.height ?? 0) + 4 * this.scaleFactor;
 
     // position
     let x = this.monitor.x + this.sw / 2 - this.width / 2;
@@ -677,64 +800,60 @@ export default class SearchLightExt extends Extension {
   }
 
   _acquire_ui() {
-    if (this._entry) return;
+    if (this._entry) return true;
 
-    if (!Main.overview._toggle) {
-      Main.overview._toggle = Main.overview.toggle;
+    const entry = Main.overview.searchEntry;
+    const search = Main.overview.searchController;
+    if (!entry || !search) {
+      log('Search Light: searchEntry or searchController not available');
+      return false;
     }
-    Main.overview.toggle = () => {
-      if (this._search && this._search.visible) {
-        this._search._text.get_parent().grab_key_focus();
-      }
-    };
-    if (!Main.overview._hide) {
-      Main.overview._hide = Main.overview.hide;
+
+    const searchResults = search._searchResults;
+    const entryParent = entry.get_parent();
+    const searchParent = search.get_parent();
+    const text = search._text;
+    if (!searchResults || !entryParent || !searchParent || !text) {
+      log('Search Light: incomplete overview search UI');
+      return false;
     }
-    Main.overview.hide = () => {
-      this.mainContainer.opacity = 0;
-      Main.overview._hide();
-    };
 
     this._queryDisplay();
-
     this.scaleFactor = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+    this._entry = entry;
+    this._entryParent = entryParent;
+    this._search = search;
+    this._searchParent = searchParent;
+    this._searchResults = searchResults;
+    this._uiState = new PropertyPatchSet();
 
-    this._entry = Main.overview.searchEntry;
-    this._entryParent = this._entry.get_parent();
-    this._entry.add_style_class_name('slc');
+    const originalToggle = Main.overview.toggle;
+    const originalHide = Main.overview.hide;
+    const originalActivateDefault = searchResults.activateDefault;
+    try {
+      this._uiState.patch(Main.overview, 'toggle', () => {
+        this.hide();
+        originalToggle?.call(Main.overview);
+      });
+      this._uiState.patch(Main.overview, 'hide', () => {
+        this.hide();
+        originalHide?.call(Main.overview);
+      });
+      this._uiState.patch(searchResults, 'activateDefault', () => {
+        if (this.mainContainer) this.mainContainer.opacity = 0;
+        originalActivateDefault.call(searchResults);
+      });
+      this._uiState.patch(search, '_searchCancelled', () => {});
 
-    this._search = Main.overview.searchController;
+      entry.add_style_class_name('slc');
+      search.hide();
+      entryParent.remove_child(entry);
+      this.container.add_child(entry);
+      searchParent.remove_child(search);
+      this.container.add_child(search);
 
-    this._search.hide();
-    this._searchResults = this._search._searchResults;
-    this._searchParent = this._search.get_parent();
-
-    if (!this._searchResults._activateDefault) {
-      this._searchResults._activateDefault =
-        this._searchResults.activateDefault;
-    }
-    this._searchResults.activateDefault = () => {
-      // hide window immediately when activated
-      this.mainContainer.opacity = 0;
-      this._searchResults._activateDefault();
-    };
-
-    if (this._entry.get_parent()) {
-      this._entry.get_parent().remove_child(this._entry);
-    }
-    this.container.add_child(this._entry);
-    if (this._search.get_parent()) {
-      this._search.get_parent().remove_child(this._search);
-    }
-    this.container.add_child(this._search);
-    if (!this._search.__searchCancelled) {
-      this._search.__searchCancelled = this._search._searchCancelled;
-      this._search._searchCancelled = () => {};
-    }
-    this._search._text.get_parent().grab_key_focus();
-    this._textChangedEventId = this._search._text.connect(
-      'text-changed',
-      () => {
+      this._textChangedEventId = text.connect('text-changed', () => {
+        if (this._search !== search || !this.container) return;
         this.container.set_size(this.width, this.height);
         this.mainContainer.set_size(this.width, this.height);
         if (this._corners) {
@@ -742,54 +861,88 @@ export default class SearchLightExt extends Extension {
           this._corners[3].y = this.height - this._corners[1].height;
           this._edges[3].y = this.height - 2;
         }
-        this._search.show();
-      },
-    );
+        search.show();
+      });
 
-    this._search._text.get_parent().grab_key_focus();
+      text.get_parent()?.grab_key_focus();
+      return true;
+    } catch (err) {
+      logError(err, 'Search Light: failed to acquire overview search UI');
+      this._release_ui();
+      return false;
+    }
   }
 
   _release_ui() {
-    if (this._entry) {
-      if (this._entry.get_parent()) {
-        this._entry.get_parent().remove_child(this._entry);
-      }
-      this._entryParent.add_child(this._entry);
-      this._entry = null;
-    }
+    if (this._releasingUi) return;
 
-    if (this._search) {
-      this._removeProviders();
-      this._search.hide();
-      if (this._search.get_parent()) {
-        this._search.get_parent().remove_child(this._search);
-      }
-      this._searchParent.add_child(this._search);
-      if (this._textChangedEventId) {
-        this._search._text.disconnect(this._textChangedEventId);
-        this._textChangedEventId = null;
-      }
-      if (this._search.__searchCancelled) {
-        this._search._searchCancelled = this._search.__searchCancelled;
-        this._search.__searchCancelled = null;
-      }
-      this._search = null;
+    this._releasingUi = true;
+    try {
+      this._releaseUiInternal();
+    } finally {
+      this._releasingUi = false;
+    }
+  }
 
-      if (this._searchResults._activateDefault) {
-        this._searchResults.activateDefault =
-          this._searchResults._activateDefault;
-        this._searchResults._activateDefault = null;
-      }
-    }
+  _releaseUiInternal() {
+    const entry = this._entry;
+    const search = this._search;
+    const entryParent = this._entryParent;
+    const searchParent = this._searchParent;
 
-    if (Main.overview._toggle) {
-      Main.overview.toggle = Main.overview._toggle;
-      Main.overview._toggle = null;
+    this._cleanup('disconnect search text', () => {
+      const text = search?._text;
+      if (this._textChangedEventId && text)
+        text.disconnect(this._textChangedEventId);
+    });
+    this._textChangedEventId = null;
+
+    this._restorePatchedState(this._uiState, 'failed to restore search UI');
+    this._uiState = null;
+
+    if (search) {
+      this._cleanup('remove search providers', () => this._removeProviders());
+      this._cleanup('hide native search', () => search.hide());
     }
-    if (Main.overview._hide) {
-      Main.overview.hide = Main.overview._hide;
-      Main.overview._hide = null;
+    this._restoreActor(entry, entryParent);
+    this._restoreActor(search, searchParent);
+    this._cleanup('restore search entry style', () =>
+      entry?.remove_style_class_name('slc'),
+    );
+
+    this._entry = null;
+    this._entryParent = null;
+    this._search = null;
+    this._searchParent = null;
+    this._searchResults = null;
+  }
+
+  _restorePatchedState(state, message) {
+    for (const err of state?.restore() ?? []) {
+      logError(err, `Search Light: ${message}`);
     }
+  }
+
+  _restoreActor(actor, originalParent) {
+    for (const err of restoreActorBestEffort(
+      actor,
+      originalParent,
+      this.container,
+    )) {
+      logError(err, 'Search Light: failed to restore overview actor');
+    }
+  }
+
+  _disableUnredirect() {
+    if (this._unredirectDisabled) return;
+    global.compositor.disable_unredirect();
+    this._unredirectDisabled = true;
+  }
+
+  _restoreUnredirect() {
+    if (!this._unredirectDisabled) return;
+    global.compositor.enable_unredirect();
+    this._unredirectDisabled = false;
   }
 
   _updateCss(disable) {
@@ -910,40 +1063,57 @@ export default class SearchLightExt extends Extension {
   }
 
   _toggle_search_light() {
-    if (this._inOverview) return;
-    if (!this._visible) {
-      this.show();
-      if (this._entry) {
-        global.stage.set_key_focus(this._entry);
+    if (this._inOverview || this._toggling) return;
+    this._toggling = true;
+    try {
+      if (!this._visible) {
+        this.show();
+        if (this._entry) {
+          global.stage.set_key_focus(this._entry);
+        }
+      } else {
+        this.hide();
       }
-    } else {
-      global.stage.set_key_focus(null);
+    } finally {
+      this._toggling = false;
     }
   }
 
   _add_events() {
-    global.stage.connectObject(
-      'notify::key-focus',
-      this._onKeyFocusChanged.bind(this),
-      'key-press-event',
-      this._onKeyPressed.bind(this),
-      this,
-    );
-
-    global.display.connectObject(
-      'notify::focus-window',
-      this._onFocusWindow.bind(this),
-      'in-fullscreen-changed',
-      this._onFullScreen.bind(this),
-      this,
-    );
+    this._remove_events();
+    const events = new SignalConnectionSet();
+    this._events = events;
+    try {
+      events.connectAll([
+        [
+          global.stage,
+          'notify::key-focus',
+          this._onKeyFocusChanged.bind(this),
+        ],
+        [global.stage, 'key-press-event', this._onKeyPressed.bind(this)],
+        [
+          global.display,
+          'notify::focus-window',
+          this._onFocusWindow.bind(this),
+        ],
+        [
+          global.display,
+          'in-fullscreen-changed',
+          this._onFullScreen.bind(this),
+        ],
+      ]);
+    } catch (err) {
+      if (this._events === events) this._events = null;
+      throw err;
+    }
   }
 
   _remove_events() {
-    global.display.disconnectObject(this);
-    global.stage.disconnectObject(this);
-    Main.overview.disconnectObject(this);
-    Shell.AppSystem.get_default().disconnectObject(this);
+    const events = this._events;
+    this._events = null;
+    for (const err of events?.disconnectAll() ?? []) {
+      logError(err, 'Search Light: failed to disconnect event');
+    }
   }
 
   _onOverviewShowing() {
@@ -971,6 +1141,10 @@ export default class SearchLightExt extends Extension {
 
       // elaborate way of hiding the popup
       popup.opacity = 0;
+      if (this._startupSeq) {
+        this._hiTimer.cancel(this._startupSeq);
+        this._startupSeq = null;
+      }
       this._startupSeq = this._hiTimer.runSequence([
         {
           func: () => {
@@ -992,11 +1166,55 @@ export default class SearchLightExt extends Extension {
 
   _onFocusWindow(w, e) {}
 
+  _cancelDeferredHide() {
+    this._focusGeneration = (this._focusGeneration ?? 0) + 1;
+    if (!this._deferredHideId) return;
+
+    GLib.source_remove(this._deferredHideId);
+    this._deferredHideId = null;
+    this._deferredHideRequiresFocusOutside = false;
+  }
+
+  _hasSearchFocus() {
+    const focus = global.stage.get_key_focus();
+    return Boolean(
+      focus &&
+        (this._entry?.contains(focus) || this._searchResults?.contains(focus)),
+    );
+  }
+
+  _scheduleHide(requireFocusOutside = false) {
+    if (this._disabled) return;
+    if (this._deferredHideId) {
+      if (this._deferredHideRequiresFocusOutside && !requireFocusOutside) {
+        this._cancelDeferredHide();
+      } else {
+        return;
+      }
+    }
+
+    const generation = this._focusGeneration;
+    this._deferredHideRequiresFocusOutside = requireFocusOutside;
+    this._deferredHideId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      this._deferredHideId = null;
+      this._deferredHideRequiresFocusOutside = false;
+      if (
+        this._disabled ||
+        generation !== this._focusGeneration ||
+        (requireFocusOutside && this._hasSearchFocus())
+      ) {
+        return GLib.SOURCE_REMOVE;
+      }
+
+      this.hide();
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
   _onKeyFocusChanged(previous) {
-    if (!this._entry) return;
+    if (!this._entry || this._toggling) return;
     let focus = global.stage.get_key_focus();
-    let appearFocused =
-      focus && (this._entry.contains(focus) || this._searchResults.contains(focus));
+    const appearFocused = this._hasSearchFocus();
 
     if (!appearFocused) {
       // popups are not handled well.. hide immediately
@@ -1009,7 +1227,9 @@ export default class SearchLightExt extends Extension {
         this._hidePopups();
       }
 
-      this.hide();
+      this._scheduleHide(true);
+    } else {
+      this._cancelDeferredHide();
     }
 
     // hide window immediately when activated
@@ -1025,20 +1245,22 @@ export default class SearchLightExt extends Extension {
   }
 
   _onKeyPressed(obj, evt) {
-    if (!this._entry) return;
+    if (!this._entry || this._toggling) return;
     let focus = global.stage.get_key_focus();
     if (!focus || !this._entry.contains(focus)) {
       if (evt.get_key_symbol() === Clutter.KEY_Escape) {
-        this.hide();
+        this._scheduleHide();
         return Clutter.EVENT_STOP;
       }
-      this._search._text.get_parent().grab_key_focus();
+      this._search?._text?.get_parent()?.grab_key_focus();
     }
 
     return Clutter.EVENT_STOP;
   }
 
   _onFullScreen() {
-    this.hide();
+    if (!this._toggling) {
+      this._scheduleHide();
+    }
   }
 }

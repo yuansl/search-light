@@ -3,8 +3,9 @@
 import GLib from 'gi://GLib';
 
 export const Timer = class {
-  constructor(name) {
+  constructor(name, reportError = logError) {
     this._name = name;
+    this._reportError = reportError;
     this._subscribers = [];
     this._subscriberId = 0xff;
   }
@@ -136,9 +137,14 @@ export const Timer = class {
       return true;
     }
 
-    this._subscribers.forEach((s) => {
+    [...this._subscribers].forEach((s) => {
       if (s.onUpdate) {
-        s.onUpdate(s, this._resolution);
+        try {
+          s.onUpdate(s, this._resolution);
+        } catch (err) {
+          this.unsubscribe(s);
+          this._reportError(err, `Timer ${this._name}: subscriber failed`);
+        }
       }
     });
 
@@ -239,8 +245,11 @@ export const Timer = class {
       onUpdate: (s, dt) => {
         s._time += dt;
         if (s._time >= s._delay) {
-          s._func(s);
-          s._time -= s._delay;
+          try {
+            s._func(s);
+          } finally {
+            s._time -= s._delay;
+          }
         }
       },
     };
@@ -261,10 +270,15 @@ export const Timer = class {
       onUpdate: (s, dt) => {
         s._time += dt;
         if (s._time >= s._delay) {
-          if (s._func(s)) {
-            this.unsubscribe(s);
+          let shouldStop = false;
+          try {
+            shouldStop = s._func(s);
+          } finally {
+            if (shouldStop) {
+              this.unsubscribe(s);
+            }
+            s._time -= s._delay;
           }
-          s._time -= s._delay;
         }
       },
     };
@@ -285,8 +299,11 @@ export const Timer = class {
       onUpdate: (s, dt) => {
         s._time += dt;
         if (s._time >= s._delay) {
-          s._func(s);
-          this.unsubscribe(s);
+          try {
+            s._func(s);
+          } finally {
+            this.unsubscribe(s);
+          }
         }
       },
     };
@@ -307,8 +324,11 @@ export const Timer = class {
       onUpdate: (s, dt) => {
         s._time += dt;
         if (s._time >= s._delay) {
-          s._func(s);
-          this.unsubscribe(s);
+          try {
+            s._func(s);
+          } finally {
+            this.unsubscribe(s);
+          }
         }
       },
     };
@@ -334,11 +354,14 @@ export const Timer = class {
         }
         s._time += dt;
         if (s._time >= current.delay) {
-          current.func(current);
-          s._time = -current.delay;
-          s._currentIdx++;
-          if (s._currentIdx >= s._sequences.length && s._loop) {
-            s._currentIdx = 0;
+          try {
+            current.func(current);
+          } finally {
+            s._time = -current.delay;
+            s._currentIdx++;
+            if (s._currentIdx >= s._sequences.length && s._loop) {
+              s._currentIdx = 0;
+            }
           }
         }
       },
@@ -347,9 +370,9 @@ export const Timer = class {
   }
 
   runAnimation(array, settings) {
-    if (typeof func === 'object' && !array.length) {
-      func._time = 0;
-      return this.subscribe(func);
+    if (typeof array === 'object' && !array.length) {
+      array._time = 0;
+      return this.subscribe(array);
     }
 
     let duration = 0;
